@@ -45,14 +45,24 @@ class AudioProApi:
             f"https://{self.host}/httpapi.asp?command={quote(command, safe=':/,')}",
             encoded=True,
         )
-        try:
-            async with self._session.get(
-                url, ssl=False, timeout=aiohttp.ClientTimeout(total=8)
-            ) as resp:
-                resp.raise_for_status()
-                text = await resp.text(errors="replace")
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise AudioProError(f"{self.host}: {err}") from err
+        # The speaker regularly drops idle keep-alive connections; retry once on a
+        # fresh connection before reporting a failure.
+        for attempt in (1, 2):
+            try:
+                async with self._session.get(
+                    url, ssl=False, timeout=aiohttp.ClientTimeout(total=8)
+                ) as resp:
+                    resp.raise_for_status()
+                    text = await resp.text(errors="replace")
+                break
+            except aiohttp.ServerDisconnectedError as err:
+                if attempt == 2:
+                    raise AudioProError(f"{self.host}: {err}") from err
+            except (aiohttp.ClientError, TimeoutError) as err:
+                # TimeoutError has an empty message; name the error instead.
+                raise AudioProError(
+                    f"{self.host}: {err or type(err).__name__}"
+                ) from err
         text = text.strip()
         if text in ("unknown command", "Failed", '{"status":"Failed"}'):
             raise AudioProError(f"{command}: {text}")
@@ -61,11 +71,25 @@ class AudioProApi:
         except ValueError:
             return text
 
+    async def _request_dict(self, command: str) -> dict[str, Any]:
+        """Send a command whose reply must be a JSON object.
+
+        The speaker sometimes answers with plain text or a truncated body while it
+        is busy (e.g. switching sources). Passing that on as a str would crash
+        every entity that reads it, so treat it as a failed request instead.
+        """
+        data = await self.request(command)
+        if not isinstance(data, dict):
+            raise AudioProError(
+                f"{command}: unexpected reply {str(data)[:80]!r}"
+            )
+        return data
+
     async def get_device_info(self) -> dict[str, Any]:
-        return await self.request("getStatusEx")
+        return await self._request_dict("getStatusEx")
 
     async def get_player_status(self) -> dict[str, Any]:
-        return await self.request("getPlayerStatusEx")
+        return await self._request_dict("getPlayerStatusEx")
 
     async def get_meta_info(self) -> dict[str, Any]:
         try:
